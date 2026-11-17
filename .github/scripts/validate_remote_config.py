@@ -10,7 +10,7 @@ Errors (exit 1) are things the app would ignore or fall back from.
 Warnings are legal but worth a second look (a missing optional key, say).
 
 The schema below mirrors the app's parsers (RemoteConfigManager.parseJson,
-FairyConfig, TechBonusOverrides, BugReportConfig). When the app learns a new
+FairyConfig, TechBonusOverrides, BugReportConfig, CatalogAdditions). When the app learns a new
 field, add it to SCHEMA here in the same change that publishes it, or this check
 will flag it as an unknown key.
 
@@ -392,6 +392,193 @@ def check_forge(r, path, v):
                 positive_int(r, "%s.%s" % (rpath, field), row[field])
 
 
+# ---- catalogAdditions (app 1.3.5) ----------------------------------------------
+#
+# Pets, mounts, items and skills for the Heroic / Infinite / Eternal expansion, published
+# as each is confirmed. Mirrors CatalogAdditions.parse in the app: every bad entry is
+# dropped ON ITS OWN with only a log line, so a typo silently leaves that pet or skill
+# "not supported yet" for every player. Hence errors here, not warnings.
+
+CATALOG_RARITIES = RARITIES + ["Heroic", "Infinite", "Eternal"]
+EXPANSION_TIERS = {"Heroic", "Infinite", "Eternal"}
+# ItemData.tiers by age index (0..12) and CatalogAdditions.ITEM_TYPES (the middle
+# number of an item id).
+ITEM_AGES = ["Primitive", "Medieval", "Early-Modern", "Modern", "Space", "Interstellar",
+             "Multiverse", "Quantum", "Underworld", "Divine", "Heroic", "Infinite", "Eternal"]
+ITEM_TYPES = ["Helmet", "Armour", "Gloves", "Necklace", "Ring", "Weapon", "Shoes", "Belt"]
+# SkillDatabase.BUILT_IN_SKILLS: the app refuses a published skill with one of these ids.
+BUILT_IN_SKILL_IDS = {
+    "Meat", "Arrows", "Shout", "Berserk", "CannonBarrage", "Shuriken", "Thorns", "Buff",
+    "RainOfArrows", "Morale", "Meteorite", "Bomb", "Worm", "Stampede", "Lightning",
+    "HigherMorale", "StrafeRun", "Drone",
+}
+CATALOG_MAX_NAME = 40
+SKILL_ID_RE = re.compile(r"^[A-Za-z]{3,40}$")
+MIN_PHRASE_LETTERS = 10
+
+
+def catalog_name(r, path, v):
+    if not isinstance(v, str) or not v.strip() or len(v.strip()) > CATALOG_MAX_NAME:
+        r.error(path, "must be a name of 1 to %d characters, got %s" % (CATALOG_MAX_NAME, describe(v)))
+        return None
+    return v.strip()
+
+
+def catalog_rarity(r, path, v):
+    match = next((x for x in CATALOG_RARITIES if isinstance(v, str) and x.lower() == v.strip().lower()), None)
+    if match is None:
+        r.error(path, "must be one of %s, got %s" % (", ".join(CATALOG_RARITIES), describe(v)))
+    elif match != v:
+        r.warn(path, 'the app accepts it, but write it as "%s"' % match)
+    return match
+
+
+def check_catalog_creatures(r, path, v):
+    if not isinstance(v, list):
+        r.error(path, "must be an array [ ... ], got %s" % describe(v))
+        return
+    names, ids = set(), set()
+    for i, e in enumerate(v):
+        epath = "%s[%d]" % (path, i)
+        if not expect_object(r, epath, e):
+            continue
+        unknown_keys(r, epath, e, ["rarity", "id", "name"])
+        rarity = catalog_rarity(r, epath + ".rarity", e.get("rarity"))
+        cid = e.get("id")
+        if not is_int(cid) or cid < 0:
+            r.error(epath + ".id", "must be the game's id, a whole number 0 or more, got %s" % describe(cid))
+            cid = None
+        name = catalog_name(r, epath + ".name", e.get("name"))
+        if rarity and rarity not in EXPANSION_TIERS:
+            r.warn(epath, "%s is compiled into the app; it refuses an entry whose name or id "
+                          "it already has, so double-check this is genuinely new" % rarity)
+        if name and name.lower() in names:
+            r.error(epath + ".name", "%s is listed twice; the app drops the second" % describe(name))
+        if rarity and cid is not None and (rarity, cid) in ids:
+            r.error(epath + ".id", "%s %d is listed twice; the app drops the second" % (rarity, cid))
+        if name:
+            names.add(name.lower())
+        if rarity and cid is not None:
+            ids.add((rarity, cid))
+
+
+def check_catalog_items(r, path, v):
+    if not isinstance(v, list):
+        r.error(path, "must be an array [ ... ], got %s" % describe(v))
+        return
+    seen_ids, seen_names = set(), set()
+    for i, e in enumerate(v):
+        epath = "%s[%d]" % (path, i)
+        if not expect_object(r, epath, e):
+            continue
+        unknown_keys(r, epath, e, ["age", "type", "idx", "name"])
+        age, idx = e.get("age"), e.get("idx")
+        if not is_int(age) or not 0 <= age < len(ITEM_AGES):
+            r.error(epath + ".age", "must be 0 to %d (10 Heroic, 11 Infinite, 12 Eternal), got %s"
+                    % (len(ITEM_AGES) - 1, describe(age)))
+            age = None
+        elif age < 10:
+            r.warn(epath + ".age", "%s gear is compiled into the app; it refuses an id or name "
+                                   "it already has" % ITEM_AGES[age])
+        itype = next((t for t in ITEM_TYPES if isinstance(e.get("type"), str)
+                      and t.lower() == e["type"].lower()), None)
+        if itype is None:
+            r.error(epath + ".type", "must be one of %s, got %s" % (", ".join(ITEM_TYPES), describe(e.get("type"))))
+        if not is_int(idx) or idx < 0:
+            r.error(epath + ".idx", "must be the game's Idx, a whole number 0 or more, got %s" % describe(idx))
+            idx = None
+        name = catalog_name(r, epath + ".name", e.get("name"))
+        if age is None or itype is None or idx is None:
+            continue
+        item_id = "%d_%d_%d" % (age, ITEM_TYPES.index(itype), idx)
+        if item_id in seen_ids:
+            r.error(epath, "item %s is listed twice; the app drops the second" % item_id)
+        if name and (age, name.lower()) in seen_names:
+            r.error(epath + ".name", "%s is listed twice in %s; the app drops the second"
+                    % (describe(name), ITEM_AGES[age]))
+        seen_ids.add(item_id)
+        if name:
+            seen_names.add((age, name.lower()))
+
+
+def check_catalog_level_array(r, path, v):
+    """Returns "empty" (absent or []), "ok" (100 finite numbers 0 or more) or "bad"."""
+    if v is None or v == []:
+        return "empty"
+    if (not isinstance(v, list) or len(v) != SKILL_MAX_LEVEL
+            or not all(is_number(x) and x >= 0 for x in v)):
+        r.error(path, "must be [] or exactly %d numbers 0 or more; the app drops the whole skill otherwise"
+                % SKILL_MAX_LEVEL)
+        return "bad"
+    return "ok"
+
+
+def check_catalog_skills(r, path, v):
+    if not isinstance(v, list):
+        r.error(path, "must be an array [ ... ], got %s" % describe(v))
+        return
+    seen = set()
+    allowed = ["id", "name", "rarity", "description", "cooldown", "activeDuration", "isBuff",
+               "hitCount", "hitInterval", "hitDelay", "perHit", "damagePerLevel", "healthPerLevel"]
+    for i, e in enumerate(v):
+        epath = "%s[%d]" % (path, i)
+        if not expect_object(r, epath, e):
+            continue
+        unknown_keys(r, epath, e, allowed)
+        sid = e.get("id")
+        if not isinstance(sid, str) or not SKILL_ID_RE.match(sid):
+            r.error(epath + ".id", "must be the game's skill type, 3 to 40 letters, got %s" % describe(sid))
+        elif sid.lower() in {s.lower() for s in BUILT_IN_SKILL_IDS}:
+            r.error(epath + ".id", "%s is compiled into the app; it refuses a published copy" % sid)
+        elif sid.lower() in seen:
+            r.error(epath + ".id", "%s is listed twice; the app drops the second" % sid)
+        else:
+            seen.add(sid.lower())
+        catalog_name(r, epath + ".name", e.get("name"))
+        catalog_rarity(r, epath + ".rarity", e.get("rarity"))
+        if "cooldown" not in e:
+            r.error(epath + ".cooldown", "required; the app drops the skill without it")
+        else:
+            positive_number(r, epath + ".cooldown", e["cooldown"])
+        if "hitCount" not in e:
+            r.error(epath + ".hitCount", "required; the app drops the skill without it")
+        else:
+            positive_number(r, epath + ".hitCount", e["hitCount"])
+        for n in ("activeDuration", "hitInterval", "hitDelay"):
+            if n in e:
+                non_negative_number(r, "%s.%s" % (epath, n), e[n])
+        for b in ("isBuff", "perHit"):
+            if b in e and not isinstance(e[b], bool):
+                r.error("%s.%s" % (epath, b), "must be true or false without quotes")
+        dmg = check_catalog_level_array(r, epath + ".damagePerLevel", e.get("damagePerLevel"))
+        hp = check_catalog_level_array(r, epath + ".healthPerLevel", e.get("healthPerLevel"))
+        if dmg == "empty" and hp == "empty":
+            r.error(epath, "needs damagePerLevel or healthPerLevel; the app drops a skill with neither")
+        desc = e.get("description")
+        letters = sum(c.isalpha() for c in desc) if isinstance(desc, str) else 0
+        if desc is not None and not isinstance(desc, str):
+            r.error(epath + ".description", "must be text, got %s" % describe(desc))
+        elif letters < MIN_PHRASE_LETTERS:
+            r.warn(epath + ".description", "no phrase of %d+ letters, so the skill can only be "
+                                           "recognised by its title (the stylised font OCRs badly)"
+                   % MIN_PHRASE_LETTERS)
+
+
+def check_catalog_additions(r, path, v):
+    if not expect_object(r, path, v):
+        return
+    unknown_keys(r, path, v, ["pets", "mounts", "items", "skills"])
+    if "pets" in v:
+        check_catalog_creatures(r, path + ".pets", v["pets"])
+    if "mounts" in v:
+        check_catalog_creatures(r, path + ".mounts", v["mounts"])
+    if "items" in v:
+        check_catalog_items(r, path + ".items", v["items"])
+    if "skills" in v:
+        check_catalog_skills(r, path + ".skills", v["skills"])
+    r.warn(path, "only app 1.3.5 (versionCode 135) and later read this; older installs ignore it")
+
+
 SCHEMA = {
     "version": positive_int,
     "announcement": check_announcement,
@@ -421,10 +608,13 @@ SCHEMA = {
     "oneVcianPublishableKey": check_onevcian_publishable_key,
     "oneVcianSiteUrl": check_onevcian_site_url,
     "forge": check_forge,
+    # Expansion content (1.3.5), see check_catalog_additions.
+    "catalogAdditions": check_catalog_additions,
 }
 OPTIONAL_TOP_LEVEL = {"announcement", "techBonusOverrides", "skill_combat_overrides", "botskiRelayUrl",
                       "botskiKeyPins",
-                      "oneVcianApiBase", "oneVcianPublishableKey", "oneVcianSiteUrl"}
+                      "oneVcianApiBase", "oneVcianPublishableKey", "oneVcianSiteUrl",
+                      "catalogAdditions"}
 
 
 def reject_duplicates(pairs):
