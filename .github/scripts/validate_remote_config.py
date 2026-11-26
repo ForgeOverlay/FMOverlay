@@ -25,6 +25,8 @@ import sys
 from urllib.parse import urlparse
 
 RARITIES = ["Common", "Rare", "Epic", "Legendary", "Ultimate", "Mythic"]
+# Added by game update 2.12.1; read by app 1.3.5+, optional in the rarity maps.
+EXPANSION_RARITIES = ["Heroic", "Infinite", "Eternal"]
 
 # Keys the app reads from maxStats. Move Speed and Attack Range are read too but
 # deliberately not published, so their absence is only a warning.
@@ -130,13 +132,19 @@ def unknown_keys(r, path, obj, allowed):
 # ---- per-field checks ---------------------------------------------------------
 
 def check_rarity_map(r, path, v):
+    # App 1.3.5 also reads Heroic / Infinite / Eternal (game update 2.12.1). They are
+    # optional: apps before 1.3.5 ignore them, and 1.3.5 falls back to its compiled
+    # default per key, so only the original six are required.
     if not expect_object(r, path, v):
         return
-    unknown_keys(r, path, v, RARITIES)
+    unknown_keys(r, path, v, RARITIES + EXPANSION_RARITIES)
     for rarity in RARITIES:
         if rarity not in v:
             r.error('%s."%s"' % (path, rarity), "missing, the app would use its compiled default")
         else:
+            positive_int(r, '%s."%s"' % (path, rarity), v[rarity])
+    for rarity in EXPANSION_RARITIES:
+        if rarity in v:
             positive_int(r, '%s."%s"' % (path, rarity), v[rarity])
 
 
